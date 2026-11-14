@@ -1,6 +1,6 @@
 #!/bin/bash
 ## ============================================================
-## autosign — Trae CN / CodeBuddy / 豆包 / MiniMax Code / 千问办公 每日签到
+## autosign — Trae CN / CodeBuddy / 豆包 / MiniMax Code / 千问办公 / 华为码道 / 讯飞 AStudio 每日签到
 ##
 ## 用法:
 ##   ./run.sh                 签到（等价于 run，幂等可重复执行）
@@ -9,8 +9,10 @@
 ##   ./run.sh status          只查状态，不领取
 ##   ./run.sh claim           只尝试领取
 ##   ./run.sh doubao-login    豆包首次扫码登录（有窗口，只需一次）
-##   ./run.sh minimax-login   MiniMax Code 首次登录（有窗口，只需一次）
+##   ./run.sh minimax-login   MiniMax Code 登录（调用 mcode login，只需一次）
 ##   ./run.sh qwenwork-login  千问办公首次登录（有窗口，只需一次）
+##   ./run.sh huawei-login    华为码道首次登录（有窗口，只需一次）
+##   ./run.sh xfyun-login     讯飞 AStudio 首次登录（有窗口，只需一次）
 ##   ./run.sh install-cron    安装 crontab 定时任务（幂等）
 ##   ./run.sh uninstall-cron  卸载 crontab 定时任务
 ##   ./run.sh cron-entry      打印当前要写入 crontab 的内容（调试用）
@@ -20,7 +22,8 @@
 ## 依赖: python3 + openssl（Ubuntu 默认自带），无需 Node。
 ## Trae / CodeBuddy 读本机登录态直连接口；（Qoder 已停用，见 SIGNERS 上方说明）
 ## 豆包需要一次性扫码登录（Playwright + 本机 Chrome，之后无头运行），
-## MiniMax Code 需要一次性网页登录（登录态存本地，之后纯 HTTP 请求），
+## MiniMax Code 直接复用 mcode CLI 的登录态（~/.minimax/auth），之后纯 HTTP 请求，
+## 华为码道 / 讯飞 AStudio 需要一次性浏览器登录（登录态存本地，之后无头运行），
 ## 千问办公没有手动签到（每日积分 00:00 自动发放），脚本只做每日自动登录 + 积分核对，
 ## 未登录时只提示并跳过，不影响其他签到和 crontab 定时任务。
 ## 若项目内有 .venv（装 Playwright 用），run.sh 会自动优先使用它。
@@ -42,11 +45,13 @@ if [ -z "${PYTHON:-}" ]; then
     fi
 fi
 
-# 签到端点：Trae CN / CodeBuddy / 豆包 / MiniMax Code / 千问办公。每个脚本独立输出
-# 一行 JSON、独立退出，单个失败不会中断其余签到。
+# 签到端点：Trae CN / CodeBuddy / 豆包 / MiniMax Code / 千问办公 / 华为码道 /
+# 讯飞 AStudio。每个脚本独立输出一行 JSON、独立退出，单个失败不会中断其余签到。
 # Qoder 已停用：它的登录态由 macOS 钥匙串解密，读取口令会弹系统授权框要求输入
 # login 钥匙串密码，定时任务里无法自动完成，故不再调度（脚本仍保留在 scripts/）。
-SIGNERS=("trae_signin.py" "codebuddy_signin.py" "doubao_signin.py" "minimax_signin.py" "qwenwork_signin.py")
+# 华为码道（活动截止 2026-12-31）和讯飞 AStudio 走 Playwright 浏览器方案，
+# 与豆包一样需要一次性 login（手动登录后保存 storage state）。
+SIGNERS=("trae_signin.py" "codebuddy_signin.py" "doubao_signin.py" "minimax_signin.py" "qwenwork_signin.py" "huawei_codearts_signin.py" "xfyun_astudio_signin.py")
 
 # 定时任务每天跑 3 次（错开高峰），全部幂等，重复执行无副作用
 CRON_SCHEDULE=("7 9 * * *" "7 15 * * *" "7 21 * * *")
@@ -121,10 +126,10 @@ run_one() {
             log INFO "$script CLAIMED: $report"
             return 0 ;;
         NO_AUTH|NO_SESSION)
-            # 豆包、MiniMax 和千问办公依赖一次性登录；未登录属于预期状态，
-            # 提示后跳过，不让整轮 cron 失败。
+            # 豆包、MiniMax、千问办公、华为码道、讯飞 AStudio 依赖一次性登录；
+            # 未登录属于预期状态，提示后跳过，不让整轮 cron 失败。
             case "$script" in
-                doubao_signin.py|minimax_signin.py|qwenwork_signin.py)
+                doubao_signin.py|minimax_signin.py|qwenwork_signin.py|huawei_codearts_signin.py|xfyun_astudio_signin.py)
                     warn "  [$script] 跳过：$report"
                     log WARN "$script $result: $report"
                     return 0 ;;
@@ -178,6 +183,47 @@ cmd_doctor() {
     local rc=$?
     log INFO "doctor rc=$rc"
     return $rc
+}
+
+# ------------------------------------------------------------------ 积分/状态汇总
+# 只读查询每个平台的状态与积分余额，不执行领取。
+cmd_credits() {
+    require_python || return 2
+
+    say "== autosign $(date '+%F %T') 各平台积分/状态 =="
+    printf '%-10s %-10s %-10s %s\n' "平台" "积分" "结果" "说明"
+    printf -- '------------------------------------------------------------------------\n'
+
+    local s name out rc json_line result credits report
+    for s in "${SIGNERS[@]}"; do
+        case "$s" in
+            trae_signin.py)           name="Trae" ;;
+            qoder_signin.py)          name="Qoder" ;;
+            codebuddy_signin.py)      name="CodeBuddy" ;;
+            doubao_signin.py)         name="豆包" ;;
+            minimax_signin.py)        name="MiniMax" ;;
+            qwenwork_signin.py)       name="千问办公" ;;
+            huawei_codearts_signin.py) name="华为码道" ;;
+            xfyun_astudio_signin.py)  name="讯飞 AStudio" ;;
+            *)                        name="$s" ;;
+        esac
+
+        out="$("$PYTHON" "$SCRIPTS_DIR/$s" status 2>&1)"; rc=$?
+        json_line="$(printf '%s\n' "$out" | grep -m1 '^{' || printf '%s' "$out")"
+        result="$(parse_field "$json_line" result)"
+        credits="$(parse_field "$json_line" credits)"
+        report="$(parse_field "$json_line" report)"
+        [ -n "$report" ] || report="$out"
+        [ -n "$credits" ] || credits="-"
+
+        printf '%-10s %-10s %-10s %s\n' "$name" "$credits" "${result:-ERROR}" "$report"
+        if [ "$rc" -ne 0 ]; then
+            log WARN "credits $s rc=$rc result=$result"
+        else
+            log INFO "credits $s credits=$credits result=$result"
+        fi
+    done
+    return 0
 }
 
 # ------------------------------------------------------------------ crontab
@@ -246,16 +292,45 @@ cmd_doubao_login() {
 }
 
 cmd_minimax_login() {
+    local bin
+    bin="$(command -v mcode 2>/dev/null || true)"
+    [ -n "$bin" ] || bin="$HOME/.minimax-code/bin/mcode"
+    if [ ! -x "$bin" ]; then
+        err "未找到 mcode CLI，请先安装 MiniMax Code：npm i -g @minimax-ai/code"
+        return 2
+    fi
+    say "通过 mcode 登录 MiniMax Code（登录态由 CLI 维护，签到脚本自动复用）"
+    "$bin" login --region cn
+    local rc=$?
+    log INFO "minimax login rc=$rc"
+    return $rc
+}
+
+cmd_huawei_login() {
     require_python || return 2
-    local path="$SCRIPTS_DIR/minimax_signin.py"
+    local path="$SCRIPTS_DIR/huawei_codearts_signin.py"
     if [ ! -f "$path" ]; then
         err "缺少 $path"
         return 2
     fi
-    say "打开浏览器登录 MiniMax（登录态保存到 ~/.cache/autosign/minimax.state.json）"
+    say "打开浏览器登录华为云码道（登录态保存到 ~/.cache/autosign/huawei_codearts.state.json）"
     "$PYTHON" "$path" login
     local rc=$?
-    log INFO "minimax login rc=$rc"
+    log INFO "huawei_codearts login rc=$rc"
+    return $rc
+}
+
+cmd_xfyun_login() {
+    require_python || return 2
+    local path="$SCRIPTS_DIR/xfyun_astudio_signin.py"
+    if [ ! -f "$path" ]; then
+        err "缺少 $path"
+        return 2
+    fi
+    say "打开浏览器登录讯飞 AStudio（登录态保存到 ~/.cache/autosign/xfyun_astudio.state.json）"
+    "$PYTHON" "$path" login
+    local rc=$?
+    log INFO "xfyun_astudio login rc=$rc"
     return $rc
 }
 
@@ -292,10 +367,13 @@ case "$cmd" in
     run|sign|签到)      cmd_run auto ;;
     doctor|check|体检)  shift; cmd_doctor "$@" ;;
     status)             cmd_run status ;;
+    credits|balance|积分) cmd_credits ;;
     claim)              cmd_run claim ;;
     doubao-login|doubao_login|login) cmd_doubao_login ;;
     minimax-login|minimax_login) cmd_minimax_login ;;
     qwenwork-login|qwenwork_login) cmd_qwenwork_login ;;
+    huawei-login|huawei_login|hw-login|hw_login) cmd_huawei_login ;;
+    xfyun-login|xfyun_login|astudio-login|astudio_login) cmd_xfyun_login ;;
     install-cron|install) cmd_install_cron ;;
     uninstall-cron|uninstall) cmd_uninstall_cron ;;
     cron-entry)         cron_lines ;;
