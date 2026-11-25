@@ -95,6 +95,8 @@ def auth_candidates():
             bases.append(os.environ["LOCALAPPDATA"])
     else:
         bases.append(os.path.join(home, ".config"))
+        # Linux 下 CodeBuddy IDE / 插件按 XDG 规范把登录态写在 ~/.local/share
+        bases.append(os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"))
 
     return [os.path.join(b, rel, name) for b in bases for name in AUTH_FILE_NAMES]
 

@@ -14,8 +14,15 @@ ARCH="$(uname -m)"
 WORK_DIR="$(mktemp -d)"
 MOUNT_DIR=""
 PKG=""
-TOOLS=(trae qoder codebuddy doubao minimax)
+TOOLS=(trae qoder codebuddy doubao minimax huawei xfyun)
 SELECTED_TOOLS=()
+
+# 华为云码道 CodeArts IDE（官方 deb / macOS zip；版本随官网更新，可用环境变量覆盖）
+CODEARTS_IDE_MAC_ZIP="${CODEARTS_IDE_MAC_ZIP:-https://cnnorth4-cloudide-marketplace.obs.cn-north-4.myhuaweicloud.com/codearts/ai/latest/codearts-agent-26.11.100.zip}"
+CODEARTS_IDE_LINUX_X64_DEB="${CODEARTS_IDE_LINUX_X64_DEB:-https://codearts-agent-obs-cdn.huaweicloud.com/codearts/ai/latest/codearts-agent-linux-x64-26.11.100-39f41d5.deb}"
+CODEARTS_IDE_LINUX_ARM64_DEB="${CODEARTS_IDE_LINUX_ARM64_DEB:-https://codearts-agent-obs-cdn.huaweicloud.com/codearts/ai/latest/codearts-agent-linux-arm64-26.11.100-39f41d5.deb}"
+# 讯飞 AStudio 只发布 macOS(Apple Silicon) 和 Windows 版，官方下载地址走版本接口
+ASTUDIO_RELEASE_API="${ASTUDIO_RELEASE_API:-https://agent.xfyun.cn/xingchen-studio/client/releases/latest}"
 
 say()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 ok()   { printf '\033[1;32m[OK]\033[0m %s\n' "$*"; }
@@ -48,6 +55,8 @@ tool_label() {
         codebuddy) echo "CodeBuddy" ;;
         doubao) echo "豆包" ;;
         minimax) echo "MiniMax Code" ;;
+        huawei) echo "华为码道 CodeArts" ;;
+        xfyun) echo "讯飞 AStudio" ;;
     esac
 }
 
@@ -76,7 +85,7 @@ select_tools() {
             local n
             for n in $(printf '%s' "$reply" | tr ',' ' '); do
                 case "$n" in
-                    1|2|3|4|5) SELECTED_TOOLS+=("${TOOLS[$((n - 1))]}") ;;
+                    1|2|3|4|5|6|7) SELECTED_TOOLS+=("${TOOLS[$((n - 1))]}") ;;
                     *) warn "忽略无效编号：$n" ;;
                 esac
             done
@@ -157,6 +166,95 @@ install_qoder_mac() {
     MOUNT_DIR=""
 }
 
+install_codearts_mac() {
+    if [ -d "/Applications/CodeArts.app" ] || [ -d "/Applications/CodeArts Agent.app" ]; then
+        ok "已安装华为码道 CodeArts"
+        return
+    fi
+    if [ "$ARCH" != "arm64" ]; then
+        warn "华为码道 CodeArts 官方只提供 Apple Silicon 安装包，当前架构 $ARCH 请改用官方 CLI："
+        warn "curl -fsSL https://cnnorth4-cloudide-marketplace.obs.cn-north-4.myhuaweicloud.com/codearts/cli_tui/install_script/install.sh | bash"
+        return
+    fi
+    local zip="$WORK_DIR/codearts-ide.zip"
+    say "下载并安装华为码道 CodeArts IDE"
+    curl -fL --retry 3 --progress-bar -o "$zip" "$CODEARTS_IDE_MAC_ZIP"
+    mkdir -p "$WORK_DIR/codearts-mac"
+    unzip -q "$zip" -d "$WORK_DIR/codearts-mac"
+    local app
+    app="$(find "$WORK_DIR/codearts-mac" -maxdepth 3 -type d -name '*.app' -print -quit)"
+    if [ -z "$app" ]; then
+        err "CodeArts 安装包中没有找到 .app"
+        exit 1
+    fi
+    ditto "$app" "/Applications/$(basename "$app")"
+    xattr -dr com.apple.quarantine "/Applications/$(basename "$app")" 2>/dev/null || true
+    ok "已安装 $(basename "$app")"
+}
+
+install_codearts_linux() {
+    if dpkg-query -W -f='${Status}' codearts-agent 2>/dev/null | grep -q "install ok installed"; then
+        ok "已安装华为码道 CodeArts"
+        return
+    fi
+    if [ "$PKG" != "apt" ]; then
+        warn "华为码道只为 Linux 提供 deb 包，当前包管理器 $PKG 请手动安装或改用官方 CLI"
+        return
+    fi
+    case "$ARCH" in
+        x86_64) install_linux_package "codearts-agent.deb" "$CODEARTS_IDE_LINUX_X64_DEB" ;;
+        aarch64|arm64) install_linux_package "codearts-agent.deb" "$CODEARTS_IDE_LINUX_ARM64_DEB" ;;
+        *) warn "华为码道没有当前架构的 Linux 安装包：$ARCH"; return ;;
+    esac
+}
+
+astudio_download_url() {
+    local platform="$1"
+    curl -fsSL --retry 3 "$ASTUDIO_RELEASE_API" | python3 -c '
+import json, sys
+platform = sys.argv[1]
+data = json.load(sys.stdin).get("data") or []
+for item in data:
+    if item.get("platform") == platform:
+        print(item.get("downloadUrl", ""))
+        break
+' "$platform"
+}
+
+install_astudio_mac() {
+    if [ -d "/Applications/AStudio.app" ]; then
+        ok "已安装讯飞 AStudio"
+        return
+    fi
+    if [ "$ARCH" != "arm64" ]; then
+        warn "讯飞 AStudio 客户端只支持 Apple Silicon，当前架构 $ARCH 请改用网页版 https://agent.xfyun.cn"
+        return
+    fi
+    local url image
+    url="$(astudio_download_url mac || true)"
+    if [ -z "$url" ]; then
+        warn "未能获取 AStudio 下载地址，请手动下载：https://agent.xfyun.cn/studio-download"
+        return
+    fi
+    image="$WORK_DIR/astudio.dmg"
+    MOUNT_DIR="$WORK_DIR/astudio-mount"
+    say "下载并安装讯飞 AStudio"
+    curl -fL --retry 3 --progress-bar -o "$image" "$url"
+    mkdir -p "$MOUNT_DIR"
+    hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT_DIR" "$image" >/dev/null
+    local app_source
+    app_source="$(find "$MOUNT_DIR" -maxdepth 3 -type d -name 'AStudio.app' -print -quit)"
+    if [ -z "$app_source" ]; then
+        err "AStudio 安装镜像中没有找到应用"
+        exit 1
+    fi
+    ditto "$app_source" "/Applications/AStudio.app"
+    hdiutil detach "$MOUNT_DIR" >/dev/null
+    MOUNT_DIR=""
+    xattr -dr com.apple.quarantine "/Applications/AStudio.app" 2>/dev/null || true
+    ok "已安装 AStudio"
+}
+
 install_mac() {
     install_homebrew
     say "安装 Python、OpenSSL 和所选桌面客户端"
@@ -165,6 +263,8 @@ install_mac() {
     if is_selected codebuddy; then install_cask codebuddy-cn; else ok "跳过 CodeBuddy"; fi
     if is_selected doubao; then install_cask doubao; else ok "跳过豆包"; fi
     if is_selected qoder; then install_qoder_mac; else ok "跳过 Qoder CN"; fi
+    if is_selected huawei; then install_codearts_mac; else ok "跳过华为码道 CodeArts"; fi
+    if is_selected xfyun; then install_astudio_mac; else ok "跳过讯飞 AStudio"; fi
 }
 
 install_linux_deps() {
@@ -297,6 +397,16 @@ install_linux() {
     install_linux_deps
     install_linux_clients
     install_codebuddy_linux
+    if is_selected huawei; then
+        install_codearts_linux
+    else
+        ok "跳过华为码道 CodeArts"
+    fi
+    if is_selected xfyun; then
+        warn "讯飞 AStudio 只提供 macOS(Apple Silicon) 和 Windows 客户端，Linux 请直接用网页版 https://agent.xfyun.cn 登录签到"
+    else
+        ok "跳过讯飞 AStudio"
+    fi
     if is_selected doubao; then
         say "豆包签到使用 Playwright Chromium，无需 Linux 豆包桌面端"
     else
@@ -318,9 +428,13 @@ install_minimax() {
     export PATH="$HOME/.minimax-code/bin:$PATH"
 }
 
+playwright_needed() {
+    is_selected doubao || is_selected huawei || is_selected xfyun
+}
+
 install_python_deps() {
-    if ! is_selected doubao; then
-        ok "未选择豆包，跳过 Playwright 环境"
+    if ! playwright_needed; then
+        ok "所选平台都不需要浏览器自动化，跳过 Playwright 环境"
         return
     fi
     say "配置 Playwright 虚拟环境和 Chromium"
@@ -450,6 +564,26 @@ interactive_logins() {
         elif confirm_login "MiniMax Code"; then
             if ! "$RUN_SH" minimax-login; then
                 warn "MiniMax 登录未完成，之后运行 ./run.sh minimax-login 重试"
+            fi
+        fi
+    fi
+
+    if is_selected huawei; then
+        if [ -s "$HOME/.cache/autosign/huawei_codearts.state.json" ]; then
+            ok "华为码道已有登录态"
+        elif confirm_login "华为码道（浏览器登录华为云账号）"; then
+            if ! "$RUN_SH" huawei-login; then
+                warn "华为码道登录未完成，之后运行 ./run.sh huawei-login 重试"
+            fi
+        fi
+    fi
+
+    if is_selected xfyun; then
+        if [ -s "$HOME/.cache/autosign/xfyun_astudio.state.json" ]; then
+            ok "讯飞 AStudio 已有登录态"
+        elif confirm_login "讯飞 AStudio（浏览器登录讯飞账号）"; then
+            if ! "$RUN_SH" xfyun-login; then
+                warn "讯飞 AStudio 登录未完成，之后运行 ./run.sh xfyun-login 重试"
             fi
         fi
     fi

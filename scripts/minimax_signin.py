@@ -14,8 +14,11 @@
   - 头 `yy` = md5(encodeURIComponent(path+query) + "_" + 请求体 + md5(nowMs) + "ooui")，
     与 mcode 客户端保持一致。
 
-登录态由 mcode 自行维护：没登录或过期时执行 `./run.sh minimax-login`（即 mcode login），
-或者平时跑一次 mcode，CLI 会自动续期。日常签到只读本地 token 发 HTTP 请求，不起浏览器。
+登录态由 mcode 维护：token 快过期时脚本会用 refreshToken 自动向
+  https://account.minimax.cn/oauth2/token 续期并写回 auth.json，
+所以不需要每天启动 mcode。只有 refreshToken 本身失效（约 30 天未使用）时
+才需要执行 `./run.sh minimax-login`（即 mcode login）重新登录。
+日常签到不依赖浏览器，也不需要启动 mcode。
 
 签到面板状态码：1 未开始 / 2 可领取 / 3 已领取 / 4 已停用。
 重复执行幂等：先查 status，今日已领取直接返回 ALREADY，不再发 claim。
@@ -34,6 +37,7 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -46,6 +50,17 @@ REQUEST_TIMEOUT = float(os.environ.get("MINIMAX_TIMEOUT", "15"))
 
 # mcode 客户端签名盐，与前端一致
 SIGN_SALT = "I*7Cf%WZ#S&%1RlZJ&C2"
+
+# mcode OAuth（与 CLI 内部一致），用于自动续期
+OAUTH_TOKEN_ENDPOINTS = {
+    "cn": "https://account.minimax.cn/oauth2/token",
+    "en": "https://account.minimax.io/oauth2/token",
+}
+OAUTH_CLIENT_ID = "mcode-public"
+OAUTH_SCOPE = "agent.default"
+OAUTH_AUDIENCE = "agent-backend"
+# 提前 2 分钟续期，避免 cron 恰好卡在过期点
+REFRESH_MARGIN_SEC = 120
 
 USER_INFO_PATH = "/v1/api/user/info"
 STATUS_PATH = "/minimax-cloud/api/v1/signin/status"
@@ -79,8 +94,95 @@ def app_version():
 APP_VERSION = app_version()
 
 
+def oauth_token_endpoint(path):
+    """按 auth.json 路径里的 region（cn/en）选 OAuth 端点。"""
+    override = os.environ.get("MINIMAX_OAUTH_TOKEN_ENDPOINT")
+    if override:
+        return override
+    parts = os.path.abspath(path).split(os.sep)
+    region = parts[-3] if len(parts) >= 4 else "cn"
+    return OAUTH_TOKEN_ENDPOINTS.get(region, OAUTH_TOKEN_ENDPOINTS["cn"])
+
+
+def write_auth(path, state):
+    """原子写回 auth.json，权限保持 0600。"""
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".auth.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def refresh_auth(best):
+    """用 refreshToken 换新 accessToken 并写回，返回新的 best 或错误。"""
+    record = best["state"]["records"].get(best["key"]) or {}
+    refresh_token = (record.get("refreshToken") or "").strip()
+    if not refresh_token:
+        return None, "NO_SESSION", (
+            "mcode 登录态里没有 refreshToken，执行 ./run.sh minimax-login 重新登录")
+
+    body = urllib.parse.urlencode({
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": OAUTH_CLIENT_ID,
+        "scope": OAUTH_SCOPE,
+        "audience": OAUTH_AUDIENCE,
+    }).encode()
+    req = urllib.request.Request(
+        oauth_token_endpoint(best["file"]), data=body, method="POST",
+        headers={"Accept": "application/json",
+                 "Content-Type": "application/x-www-form-urlencoded",
+                 "User-Agent": "MiniMaxCode"})
+    try:
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.loads(e.read().decode("utf-8"))
+        except Exception:
+            err = {}
+        return None, "NO_SESSION", (
+            "mcode 登录态自动续期失败（HTTP %s %s），执行 ./run.sh minimax-login 重新登录"
+            % (e.code, err.get("error") or ""))
+    except Exception as e:
+        return None, "NO_SESSION", (
+            "mcode 登录态自动续期失败（%s），下次重试" % type(e).__name__)
+
+    token = (data.get("access_token") or "").strip()
+    expires_in = data.get("expires_in")
+    if not token or not isinstance(expires_in, (int, float)) or expires_in <= 0:
+        return None, "NO_SESSION", (
+            "mcode 登录态自动续期失败（响应缺少 access_token/expires_in）")
+
+    new_record = dict(record)
+    new_record["accessToken"] = token
+    new_record["refreshToken"] = (
+        (data.get("refresh_token") or "").strip() or refresh_token)
+    if str(data.get("token_type") or "Bearer").lower() == "bearer":
+        new_record["tokenType"] = "Bearer"
+    new_record["expiresAtMs"] = int(time.time() * 1000) + int(expires_in * 1000)
+    # generation / loginEpoch 保持不变，避免与 mcode 的 auth-state.json 不一致
+    new_state = dict(best["state"])
+    new_state["records"] = dict(best["state"]["records"])
+    new_state["records"][best["key"]] = new_record
+    write_auth(best["file"], new_state)
+    return {"token": token, "expires_at": new_record["expiresAtMs"],
+            "file": best["file"]}, None, None
+
+
 def load_auth():
-    """从 mcode 的 auth.json 里取 accessToken（多 region 时取最晚过期的）。"""
+    """从 mcode 的 auth.json 里取 accessToken（多 region 时取最晚过期的）。
+
+    token 已过期或即将过期时自动用 refreshToken 续期并写回。
+    """
     files = [os.environ["MINIMAX_AUTH_FILE"]] if os.environ.get(
         "MINIMAX_AUTH_FILE") else sorted(glob.glob(AUTH_GLOB))
     if not files:
@@ -95,21 +197,23 @@ def load_auth():
                 state = json.load(f)
         except Exception:
             continue
-        for rec in (state.get("records") or {}).values():
+        for key, rec in (state.get("records") or {}).items():
             token = (rec.get("accessToken") or "").strip()
             if not token:
                 continue
             expires = rec.get("expiresAtMs") or 0
             if best is None or expires >= best["expires_at"]:
-                best = {"token": token, "expires_at": expires, "file": path}
+                best = {"token": token, "expires_at": expires, "file": path,
+                        "key": key, "state": state}
 
     if not best:
         return None, "NO_AUTH", "mcode 登录态里没有 accessToken，请重新执行 ./run.sh minimax-login"
-    if best["expires_at"] and best["expires_at"] / 1000 <= time.time():
-        return None, "NO_SESSION", (
-            "mcode 登录态已于 %s 过期，执行 ./run.sh minimax-login 重新登录"
-            "（或先跑一次 mcode 让 CLI 自动续期）" % time.strftime(
-                "%Y-%m-%d %H:%M", time.localtime(best["expires_at"] / 1000)))
+    now_ms = time.time() * 1000
+    if best["expires_at"] and best["expires_at"] <= now_ms + REFRESH_MARGIN_SEC * 1000:
+        refreshed, err_code, err_msg = refresh_auth(best)
+        if err_code:
+            return None, err_code, err_msg
+        return refreshed, None, None
     return best, None, None
 
 
