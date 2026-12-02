@@ -1,6 +1,6 @@
 #!/bin/bash
 ## ============================================================
-## autosign — Trae CN / Qoder CN / CodeBuddy / 豆包 / MiniMax Code / 千问办公 每日签到
+## autosign — Trae CN / CodeBuddy / 豆包 / MiniMax Code / 千问办公 每日签到
 ##
 ## 用法:
 ##   ./run.sh                 签到（等价于 run，幂等可重复执行）
@@ -18,7 +18,7 @@
 ##   ./run.sh help            本帮助
 ##
 ## 依赖: python3 + openssl（Ubuntu 默认自带），无需 Node。
-## Trae / CodeBuddy 读本机登录态直连接口；Qoder 需要客户端保持登录；
+## Trae / CodeBuddy 读本机登录态直连接口；（Qoder 已停用，见 SIGNERS 上方说明）
 ## 豆包需要一次性扫码登录（Playwright + 本机 Chrome，之后无头运行），
 ## MiniMax Code 需要一次性网页登录（登录态存本地，之后纯 HTTP 请求），
 ## 千问办公没有手动签到（每日积分 00:00 自动发放），脚本只做每日自动登录 + 积分核对，
@@ -42,10 +42,11 @@ if [ -z "${PYTHON:-}" ]; then
     fi
 fi
 
-# 签到端点：Trae CN / Qoder CN / CodeBuddy / 豆包 / MiniMax Code / 千问办公。每个脚本独立输出
+# 签到端点：Trae CN / CodeBuddy / 豆包 / MiniMax Code / 千问办公。每个脚本独立输出
 # 一行 JSON、独立退出，单个失败不会中断其余签到。
-# 注意：Qoder 的 /campaigns 接口必须带 Cosy-ClientType: 10，缺了会误报 INACTIVE。
-SIGNERS=("trae_signin.py" "qoder_signin.py" "codebuddy_signin.py" "doubao_signin.py" "minimax_signin.py" "qwenwork_signin.py")
+# Qoder 已停用：它的登录态由 macOS 钥匙串解密，读取口令会弹系统授权框要求输入
+# login 钥匙串密码，定时任务里无法自动完成，故不再调度（脚本仍保留在 scripts/）。
+SIGNERS=("trae_signin.py" "codebuddy_signin.py" "doubao_signin.py" "minimax_signin.py" "qwenwork_signin.py")
 
 # 定时任务每天跑 3 次（错开高峰），全部幂等，重复执行无副作用
 CRON_SCHEDULE=("7 9 * * *" "7 15 * * *" "7 21 * * *")
@@ -120,10 +121,10 @@ run_one() {
             log INFO "$script CLAIMED: $report"
             return 0 ;;
         NO_AUTH|NO_SESSION)
-            # Qoder 依赖桌面客户端/钥匙串，豆包、MiniMax 和千问办公依赖一次性登录；未登录
-            # 属于预期状态，提示后跳过，不让整轮 cron 失败。
+            # 豆包、MiniMax 和千问办公依赖一次性登录；未登录属于预期状态，
+            # 提示后跳过，不让整轮 cron 失败。
             case "$script" in
-                qoder_signin.py|doubao_signin.py|minimax_signin.py|qwenwork_signin.py)
+                doubao_signin.py|minimax_signin.py|qwenwork_signin.py)
                     warn "  [$script] 跳过：$report"
                     log WARN "$script $result: $report"
                     return 0 ;;
@@ -190,9 +191,7 @@ cron_lines() {
         # flock -n 防止上一次还没跑完又起一次
         #   stdout/stderr → logs/cron.out（人看的原始输出）
         #   log() 结构化行 → logs/autosign.log
-        # cron 默认带 QODER_ALLOW_OFFLINE=1：定时任务不应依赖 Qoder 客户端常开，
-        # 只要本地登录态 token 还有效就能签到；手动 ./run.sh 仍会先检查客户端。
-        printf '%s QODER_ALLOW_OFFLINE=1 flock -n %s %s run >> %s 2>&1\n' \
+        printf '%s flock -n %s %s run >> %s 2>&1\n' \
             "$entry" "$LOCK_FILE" "$SCRIPT_DIR/run.sh" "$LOG_DIR/cron.out"
     done
     printf '%s\n' "$CRON_END"
