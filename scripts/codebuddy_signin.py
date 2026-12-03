@@ -290,8 +290,13 @@ def checkin(claim=False):
         if credits is not None:
             parts.append("当前 %s credits" % credits)
         tail = "（%s）" % "，".join(parts) if parts else ""
-        return 0, {"result": "CLAIMED", "diag": base, "credits": credits,
-                   "report": ("成功领取 %s credits" % got if got else "签到成功") + tail}
+        out = {"result": "CLAIMED", "diag": base, "credits": credits,
+               "report": ("成功领取 %s credits" % got if got else "签到成功") + tail}
+        try:
+            out["earned"] = int(got)
+        except (TypeError, ValueError):
+            pass
+        return 0, out
 
     # 并发/重复请求时服务端可能回“今日已签到”，按幂等结果处理
     if "已签到" in cmsg or "已领取" in cmsg or "already" in cmsg.lower():

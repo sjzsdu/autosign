@@ -235,7 +235,11 @@ def do_login(timeout=480):
     }"""
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=False, channel="chrome")
+        try:
+            browser = p.chromium.launch(headless=False, channel="chrome")
+        except Exception:
+            # 没有安装 Google Chrome 时退回 Playwright 自带的 Chromium
+            browser = p.chromium.launch(headless=False)
         ctx = browser.new_context(locale="zh-CN", viewport={"width": 1400, "height": 900})
         page = ctx.new_page()
         page.goto(APP_URL, wait_until="domcontentloaded", timeout=60000)
