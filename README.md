@@ -25,6 +25,7 @@ autosign/
 │   ├── xfyun_astudio_signin.py   # 讯飞 AStudio（Playwright + 本机 Chrome）
 │   └── doctor.py           # 环境体检：缺什么、去哪装、下一步做什么
 ├── install.sh              # 新电脑一键安装：装依赖 + 引导登录 + 配置定时任务
+├── accounts/               # 多账号：每个 <别名>.env 指向该账号独立登录态（不入库）
 ├── .venv/                  # 可选：豆包用的 Playwright，不入库
 ├── logs/
 │   ├── autosign.log        # 结构化日志（每行 [时间] [级别] 内容）
@@ -45,6 +46,8 @@ autosign/
 ./run.sh xfyun-login    # 讯飞 AStudio 首次登录（有窗口，只需一次）
 ./run.sh install-cron   # 安装定时任务：每天 09:07 / 15:07 / 21:07 各跑一次
 ./run.sh uninstall-cron # 卸载定时任务
+./run.sh account-init b # 第二套账号：生成独立登录态档案 accounts/b.env
+./run.sh run b          # 只跑第二套账号；不带别名时默认账号 + 所有档案
 ./run.sh log 50         # 看最近 50 行日志
 ./run.sh help
 ```
@@ -96,6 +99,44 @@ launchctl bootout gui/$(id -u)/com.juzhongsun.autosign      # 停用定时任务
 21:07 各跑一次 `run.sh run`；输出写到 `logs/launchd.out` / `logs/launchd.err`，
 错过的时间点在开机后由 launchd 补跑。plist 里带了 `QODER_ALLOW_OFFLINE=1`，
 Qoder 客户端没开也会用有效 token 签到。
+
+## 一台机器签两套账号
+
+默认账号仍然是本机客户端当前的登录态，行为不变；额外账号放进
+`accounts/<别名>.env`，`./run.sh` 会依次跑默认账号和所有账号档案。
+
+```bash
+# 1. 先在本机客户端登录旧账号（Trae / CodeBuddy / Qoder），抓取快照
+./run.sh account-init b
+
+# 2. 浏览器登录态类平台，用旧账号分别登录一次（写入 accounts/b/）
+./run.sh doubao-login b
+./run.sh qwenwork-login b
+./run.sh huawei-login b     # 需要再执行
+./run.sh xfyun-login b      # 需要再执行
+./run.sh minimax-login b    # mcode 登录旧账号并复制到档案
+
+# 3. 最后把客户端切回主账号
+# 4. 验证：只跑 b / 默认账号 + b
+./run.sh run b
+./run.sh
+```
+
+每个档案用环境变量指向独立文件：`TRAE_STORAGE_FILE`、`CODEBUDDY_AUTH_FILE`、
+`QODER_AUTH_FILE`、`MINIMAX_AUTH_FILE`、`DOUBAO_STATE_FILE`、`QWENWORK_STATE_FILE`、
+`HW_CODEARTS_STATE_FILE`、`XFYUN_ASTUDIO_STATE_FILE`。`accounts/` 已加入
+`.gitignore`，里面是明文登录态，不要提交；`accounts/_default.env` 可给默认账号
+覆盖个别路径。
+
+**限制（重要）**
+
+- 豆包 / 千问办公 / 华为码道 / 讯飞 AStudio / MiniMax 的登录态是本地文件，两套
+  账号可以长期并行。注意 `mcode login` 是单文件覆盖式的：给 b 登录后，要用主账号
+  再执行一次 `mcode login` 恢复默认账号。
+- Trae / CodeBuddy / Qoder 由客户端维护登录态，一台机器同一时间只能登一个账号。
+  快照里的 token 到期后（Trae 约 7 天、CodeBuddy 约 28 天）需要把客户端切到该
+  账号、再执行一次 `./run.sh account-init <别名>` 刷新。若平台在切换账号时吊销
+  旧 token，这三个平台就无法在同一台机器长期双开，只能保留一个账号自动签到。
 
 ## 输出契约
 

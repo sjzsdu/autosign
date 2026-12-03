@@ -17,6 +17,9 @@
 ##   ./run.sh uninstall-cron  卸载 crontab 定时任务
 ##   ./run.sh cron-entry      打印当前要写入 crontab 的内容（调试用）
 ##   ./run.sh log [行数]      查看最近的运行日志
+##   ./run.sh account-init <别名>  为第二套账号建独立登录态档案（accounts/<别名>.env）
+##   ./run.sh run [别名]      签到；不带别名时跑默认账号 + 所有账号档案
+##   ./run.sh <平台>-login [别名]  登录到指定账号档案
 ##   ./run.sh help            本帮助
 ##
 ## 依赖: python3 + openssl（Ubuntu 默认自带），无需 Node。
@@ -36,6 +39,7 @@ SCRIPTS_DIR="$SCRIPT_DIR/scripts"
 LOG_DIR="$SCRIPT_DIR/logs"
 LOG_FILE="$LOG_DIR/autosign.log"
 LOCK_FILE="${TMPDIR:-/tmp}/autosign.lock"
+ACCOUNTS_DIR="$SCRIPT_DIR/accounts"
 # 豆包签到依赖 Playwright；装在项目内 .venv 时优先使用它
 if [ -z "${PYTHON:-}" ]; then
     if [ -x "$SCRIPT_DIR/.venv/bin/python3" ]; then
@@ -68,6 +72,39 @@ err() { if use_color; then printf '\033[1;31m%s\033[0m\n' "$*" >&2; else printf 
 log() {
     mkdir -p "$LOG_DIR"
     printf '[%s] [%s] %s\n' "$(date '+%F %T')" "$1" "${2:-}" >>"$LOG_FILE"
+}
+
+# ------------------------------------------------------------------ 多账号档案
+# accounts/<别名>.env 用环境变量把各平台登录态指向该账号自己的文件。
+# 没有 accounts/*.env 时行为与以前完全一致：只跑本机当前登录态。
+account_names() {
+    local f
+    for f in "$ACCOUNTS_DIR"/*.env; do
+        [ -f "$f" ] || continue
+        case "$(basename "$f" .env)" in _*) continue ;; esac
+        basename "$f" .env
+    done
+}
+
+load_env_file() {
+    local f="$1"
+    [ -f "$f" ] || return 1
+    set -a
+    # shellcheck disable=SC1090
+    . "$f"
+    set +a
+    return 0
+}
+
+load_account_env() {
+    local name="${1:-}"
+    [ -n "$name" ] || return 1
+    local f="$ACCOUNTS_DIR/$name.env"
+    if [ ! -f "$f" ]; then
+        err "未找到账号档案：$f（先执行 ./run.sh account-init $name）"
+        return 2
+    fi
+    load_env_file "$f"
 }
 
 require_python() {
@@ -151,25 +188,56 @@ run_one() {
     esac
 }
 
+run_profile() {
+    local label="$1" mode="$2"
+    say "-- 账号 $label --"
+    local failed=0 s
+    for s in "${SIGNERS[@]}"; do
+        run_one "$s" "$mode" || failed=$((failed + 1))
+    done
+    if [ "$failed" -ne 0 ]; then
+        err "账号 $label：$failed/${#SIGNERS[@]} 项失败"
+        log ERROR "account $label: $failed/${#SIGNERS[@]} failed"
+    else
+        log INFO "account $label: ${#SIGNERS[@]} ok"
+    fi
+    return "$failed"
+}
+
 cmd_run() {
-    local mode="${1:-auto}"
+    local mode="${1:-auto}" only="${2:-}"
     require_python || return 2
 
     say "== autosign $(date '+%F %T') 模式=$mode =="
-    local failed=0 total=0
 
-    for s in "${SIGNERS[@]}"; do
-        total=$((total + 1))
-        run_one "$s" "$mode" || failed=$((failed + 1))
-    done
+    if [ -n "$only" ]; then
+        load_account_env "$only" || return 2
+        run_profile "$only" "$mode"
+        [ "$?" -eq 0 ] && return 0 || return 1
+    fi
 
-    if [ "$failed" -eq 0 ]; then
-        say "完成：$total 项全部正常"
-        log INFO "run finished: $total ok"
+    local failures=0 accounts=0 name
+    # 默认账号 = 本机客户端当前登录态；个别平台可用 accounts/_default.env 覆盖路径
+    if [ -f "$ACCOUNTS_DIR/_default.env" ]; then
+        ( load_env_file "$ACCOUNTS_DIR/_default.env" && run_profile "default" "$mode" )
+    else
+        run_profile "default" "$mode"
+    fi
+    failures=$((failures + $?))
+    accounts=1
+
+    while IFS= read -r name; do
+        ( load_account_env "$name" && run_profile "$name" "$mode" )
+        failures=$((failures + $?))
+        accounts=$((accounts + 1))
+    done < <(account_names)
+
+    log INFO "run finished: accounts=$accounts failures=$failures"
+    if [ "$failures" -eq 0 ]; then
+        ok "完成：$accounts 个账号全部正常"
         return 0
     fi
-    err "完成：$failed/$total 项失败"
-    log ERROR "run finished: $failed/$total failed"
+    err "完成：$accounts 个账号中 $failures 项失败"
     return 1
 }
 
@@ -187,10 +255,7 @@ cmd_doctor() {
 
 # ------------------------------------------------------------------ 积分/状态汇总
 # 只读查询每个平台的状态与积分余额，不执行领取。
-cmd_credits() {
-    require_python || return 2
-
-    say "== autosign $(date '+%F %T') 各平台积分/状态 =="
+credits_table() {
     printf '%-10s %-10s %-10s %s\n' "平台" "积分" "结果" "说明"
     printf -- '------------------------------------------------------------------------\n'
 
@@ -223,6 +288,28 @@ cmd_credits() {
             log INFO "credits $s credits=$credits result=$result"
         fi
     done
+}
+
+cmd_credits() {
+    local only="${1:-}"
+    require_python || return 2
+
+    if [ -n "$only" ]; then
+        load_account_env "$only" || return 2
+        say "== autosign $(date '+%F %T') 账号=$only 各平台积分/状态 =="
+        credits_table
+        return 0
+    fi
+
+    say "== autosign $(date '+%F %T') 默认账号 各平台积分/状态 =="
+    credits_table
+
+    local name
+    while IFS= read -r name; do
+        ( load_account_env "$name" \
+            && say "== autosign $(date '+%F %T') 账号=$name 各平台积分/状态 ==" \
+            && credits_table )
+    done < <(account_names)
     return 0
 }
 
@@ -278,13 +365,15 @@ cmd_uninstall_cron() {
 }
 
 cmd_doubao_login() {
+    local account="${1:-}"
+    if [ -n "$account" ]; then load_account_env "$account" || return 2; fi
     require_python || return 2
     local path="$SCRIPTS_DIR/doubao_signin.py"
     if [ ! -f "$path" ]; then
         err "缺少 $path"
         return 2
     fi
-    say "打开浏览器扫码登录豆包（登录态保存到 ~/.cache/autosign/doubao.state.json）"
+    say "打开浏览器扫码登录豆包（登录态保存到 ${DOUBAO_STATE_FILE:-~/.cache/autosign/doubao.state.json}）"
     "$PYTHON" "$path" login
     local rc=$?
     log INFO "doubao login rc=$rc"
@@ -292,6 +381,8 @@ cmd_doubao_login() {
 }
 
 cmd_minimax_login() {
+    local account="${1:-}"
+    if [ -n "$account" ]; then load_account_env "$account" || return 2; fi
     local bin
     bin="$(command -v mcode 2>/dev/null || true)"
     [ -n "$bin" ] || bin="$HOME/.minimax-code/bin/mcode"
@@ -303,17 +394,32 @@ cmd_minimax_login() {
     "$bin" login --region cn
     local rc=$?
     log INFO "minimax login rc=$rc"
+    # 分账号登录时，mcode 只会写默认路径，这里复制到账号档案，避免覆盖默认账号
+    if [ "$rc" -eq 0 ] && [ -n "${MINIMAX_AUTH_FILE:-}" ]; then
+        local newest
+        newest="$(ls -t "$HOME"/.minimax/auth/*/*/mcode-public/auth.json 2>/dev/null | head -n 1)"
+        if [ -n "$newest" ]; then
+            mkdir -p "$(dirname "$MINIMAX_AUTH_FILE")"
+            cp -f "$newest" "$MINIMAX_AUTH_FILE" && chmod 600 "$MINIMAX_AUTH_FILE"
+            ok "已复制 MiniMax 登录态到 $MINIMAX_AUTH_FILE"
+            warn "默认账号的 MiniMax 登录态已被本次登录覆盖，需要时用主账号再执行一次 mcode login"
+        else
+            warn "mcode 登录成功，但没找到 auth.json，可稍后执行 ./run.sh account-init $account"
+        fi
+    fi
     return $rc
 }
 
 cmd_huawei_login() {
+    local account="${1:-}"
+    if [ -n "$account" ]; then load_account_env "$account" || return 2; fi
     require_python || return 2
     local path="$SCRIPTS_DIR/huawei_codearts_signin.py"
     if [ ! -f "$path" ]; then
         err "缺少 $path"
         return 2
     fi
-    say "打开浏览器登录华为云码道（登录态保存到 ~/.cache/autosign/huawei_codearts.state.json）"
+    say "打开浏览器登录华为云码道（登录态保存到 ${HW_CODEARTS_STATE_FILE:-~/.cache/autosign/huawei_codearts.state.json}）"
     "$PYTHON" "$path" login
     local rc=$?
     log INFO "huawei_codearts login rc=$rc"
@@ -321,13 +427,15 @@ cmd_huawei_login() {
 }
 
 cmd_xfyun_login() {
+    local account="${1:-}"
+    if [ -n "$account" ]; then load_account_env "$account" || return 2; fi
     require_python || return 2
     local path="$SCRIPTS_DIR/xfyun_astudio_signin.py"
     if [ ! -f "$path" ]; then
         err "缺少 $path"
         return 2
     fi
-    say "打开浏览器登录讯飞 AStudio（登录态保存到 ~/.cache/autosign/xfyun_astudio.state.json）"
+    say "打开浏览器登录讯飞 AStudio（登录态保存到 ${XFYUN_ASTUDIO_STATE_FILE:-~/.cache/autosign/xfyun_astudio.state.json}）"
     "$PYTHON" "$path" login
     local rc=$?
     log INFO "xfyun_astudio login rc=$rc"
@@ -335,17 +443,95 @@ cmd_xfyun_login() {
 }
 
 cmd_qwenwork_login() {
+    local account="${1:-}"
+    if [ -n "$account" ]; then load_account_env "$account" || return 2; fi
     require_python || return 2
     local path="$SCRIPTS_DIR/qwenwork_signin.py"
     if [ ! -f "$path" ]; then
         err "缺少 $path"
         return 2
     fi
-    say "打开浏览器登录千问办公（登录态保存到 ~/.cache/autosign/qwenwork.state.json）"
+    say "打开浏览器登录千问办公（登录态保存到 ${QWENWORK_STATE_FILE:-~/.cache/autosign/qwenwork.state.json}）"
     "$PYTHON" "$path" login
     local rc=$?
     log INFO "qwenwork login rc=$rc"
     return $rc
+}
+
+# ------------------------------------------------------------------ 账号档案初始化
+copy_first_existing() {
+    local dest="$1" src
+    shift
+    for src in "$@"; do
+        [ -f "$src" ] || continue
+        mkdir -p "$(dirname "$dest")"
+        cp -f "$src" "$dest" && chmod 600 "$dest"
+        ok "  已保存 $(basename "$dest") ← $src"
+        return 0
+    done
+    warn "  未找到对应本机登录态：$(basename "$dest")"
+    return 1
+}
+
+cmd_account_init() {
+    local name="${1:-}"
+    if [ -z "$name" ]; then
+        err "用法：./run.sh account-init <账号别名>"
+        return 2
+    fi
+    case "$name" in
+        .*|_*|*[!A-Za-z0-9._-]*)
+            err "别名只能用字母、数字、点、下划线、短横线，且不能以 . 或 _ 开头"
+            return 2 ;;
+    esac
+
+    local dir="$ACCOUNTS_DIR/$name"
+    local envf="$ACCOUNTS_DIR/$name.env"
+    mkdir -p "$dir"
+    chmod 700 "$ACCOUNTS_DIR" "$dir" 2>/dev/null || true
+
+    if [ -f "$envf" ]; then
+        say "账号档案已存在，保留：$envf"
+    else
+        cat >"$envf" <<EOF
+# autosign 账号档案：$name
+# 每个平台独立的登录态文件；可用 ./run.sh account-init $name 重新快照客户端登录态。
+TRAE_STORAGE_FILE=$dir/trae-storage.json
+CODEBUDDY_AUTH_FILE=$dir/codebuddy-auth.info
+QODER_AUTH_FILE=$dir/qoder-auth.v1.dat
+MINIMAX_AUTH_FILE=$dir/minimax-auth.json
+DOUBAO_STATE_FILE=$dir/doubao.state.json
+QWENWORK_STATE_FILE=$dir/qwenwork.state.json
+HW_CODEARTS_STATE_FILE=$dir/huawei_codearts.state.json
+XFYUN_ASTUDIO_STATE_FILE=$dir/xfyun_astudio.state.json
+EOF
+        chmod 600 "$envf"
+        ok "已创建账号档案：$envf"
+    fi
+
+    say "复制本机当前登录态到 $dir（需先在对应客户端登录该账号）"
+    copy_first_existing "$dir/trae-storage.json" \
+        "$HOME/.config/Trae CN/User/globalStorage/storage.json" \
+        "$HOME/.config/TRAE SOLO CN/User/globalStorage/storage.json" || true
+    copy_first_existing "$dir/codebuddy-auth.info" \
+        "$HOME/.config/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info" \
+        "${XDG_DATA_HOME:-$HOME/.local/share}/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info" || true
+    copy_first_existing "$dir/qoder-auth.v1.dat" \
+        "$HOME/.config/com.qodercn.app.stable/auth.v1.dat" || true
+    local mm
+    mm="$(ls -t "$HOME"/.minimax/auth/*/*/mcode-public/auth.json 2>/dev/null | head -n 1)"
+    if [ -n "$mm" ]; then
+        copy_first_existing "$dir/minimax-auth.json" "$mm" || true
+    else
+        warn "  未找到 MiniMax 登录态（可先执行 mcode login 再重试）"
+    fi
+
+    say "浏览器类平台按需登录一次（会写入该账号自己的登录态文件）："
+    say "  ./run.sh doubao-login $name"
+    say "  ./run.sh qwenwork-login $name"
+    say "  ./run.sh huawei-login $name    # 需要再执行"
+    say "  ./run.sh xfyun-login $name     # 需要再执行"
+    say "完成后直接 ./run.sh 即可同时签默认账号与该账号。"
 }
 
 cmd_log() {
@@ -364,20 +550,21 @@ usage() {
 # ------------------------------------------------------------------ 入口
 cmd="${1:-run}"
 case "$cmd" in
-    run|sign|签到)      cmd_run auto ;;
-    doctor|check|体检)  shift; cmd_doctor "$@" ;;
-    status)             cmd_run status ;;
-    credits|balance|积分) cmd_credits ;;
-    claim)              cmd_run claim ;;
-    doubao-login|doubao_login|login) cmd_doubao_login ;;
-    minimax-login|minimax_login) cmd_minimax_login ;;
-    qwenwork-login|qwenwork_login) cmd_qwenwork_login ;;
-    huawei-login|huawei_login|hw-login|hw_login) cmd_huawei_login ;;
-    xfyun-login|xfyun_login|astudio-login|astudio_login) cmd_xfyun_login ;;
+    run|sign|签到)      shift || true; cmd_run auto "${1:-}" ;;
+    doctor|check|体检)  shift || true; cmd_doctor "$@" ;;
+    status)             shift || true; cmd_run status "${1:-}" ;;
+    credits|balance|积分) shift || true; cmd_credits "${1:-}" ;;
+    claim)              shift || true; cmd_run claim "${1:-}" ;;
+    doubao-login|doubao_login|login) shift || true; cmd_doubao_login "${1:-}" ;;
+    minimax-login|minimax_login) shift || true; cmd_minimax_login "${1:-}" ;;
+    qwenwork-login|qwenwork_login) shift || true; cmd_qwenwork_login "${1:-}" ;;
+    huawei-login|huawei_login|hw-login|hw_login) shift || true; cmd_huawei_login "${1:-}" ;;
+    xfyun-login|xfyun_login|astudio-login|astudio_login) shift || true; cmd_xfyun_login "${1:-}" ;;
+    account-init|account_init|account-add|account_add) shift || true; cmd_account_init "${1:-}" ;;
     install-cron|install) cmd_install_cron ;;
     uninstall-cron|uninstall) cmd_uninstall_cron ;;
     cron-entry)         cron_lines ;;
-    log)                shift; cmd_log "${1:-40}" ;;
+    log)                shift || true; cmd_log "${1:-40}" ;;
     help|-h|--help)     usage ;;
     *)                  err "未知命令: $cmd"; usage; exit 2 ;;
 esac

@@ -41,7 +41,9 @@ import urllib.error
 import urllib.request
 
 API_BASE = os.environ.get("QWENWORK_API_BASE", "https://qwenwork.cn").rstrip("/")
-STATE_FILE = os.path.expanduser("~/.cache/autosign/qwenwork.state.json")
+STATE_FILE = os.environ.get(
+    "QWENWORK_STATE_FILE",
+    os.path.expanduser("~/.cache/autosign/qwenwork.state.json"))
 REQUEST_TIMEOUT = float(os.environ.get("QWENWORK_TIMEOUT", "15"))
 APP_URL = API_BASE + "/app/"
 

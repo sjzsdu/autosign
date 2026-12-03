@@ -354,8 +354,13 @@ def checkin(claim=False):
     if ccode == 200 and (cbody.get("base_resp") or {}).get("status_code") == 0:
         cdata = cbody.get("data") or {}
         got = cdata.get("points") or cdata.get("claim_points") or pts
-        return 0, {"result": "CLAIMED", "diag": diag,
-                   "report": "签到成功，领取 %s 积分" % got}
+        out = {"result": "CLAIMED", "diag": diag,
+               "report": "签到成功，领取 %s 积分" % got}
+        try:
+            out["credits"] = int(str(got).split("(")[0])
+        except (TypeError, ValueError):
+            pass
+        return 0, out
 
     msg = (cbody.get("base_resp") or {}).get("status_msg") or json.dumps(
         cbody, ensure_ascii=False)[:160]
